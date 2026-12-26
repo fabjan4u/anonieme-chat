@@ -1,10 +1,41 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { io } from 'socket.io-client';
-import { encryptData, decryptData, generateSessionCode } from './crypto';
+import {
+  deriveWireRoomId,
+  deriveRoomSalt,
+  deriveAuthKey,
+  generateEphemeralKeyPair,
+  exportPublicKey,
+  importPublicKey,
+  deriveSessionKey,
+  encryptWithKey,
+  decryptWithKey,
+  generateDtlsSas,
+} from './crypto';
 import './App.css';
 
-// We use the same host since the server will serve this app
 const SIGNALING_URL = '/';
+
+const FALLBACK_ICE_CONFIG = {
+  iceTransportPolicy: 'relay',
+  iceServers: [
+    {
+      urls: 'turn:openrelay.metered.ca:80',
+      username: 'openrelayproject',
+      credential: 'openrelayproject',
+    },
+    {
+      urls: 'turn:openrelay.metered.ca:443',
+      username: 'openrelayproject',
+      credential: 'openrelayproject',
+    },
+    {
+      urls: 'turn:openrelay.metered.ca:443?transport=tcp',
+      username: 'openrelayproject',
+      credential: 'openrelayproject',
+    },
+  ],
+};
 
 function App() {
   const [roomId, setRoomId] = useState('');
@@ -14,113 +45,217 @@ function App() {
   const [messages, setMessages] = useState([]);
   const [inputText, setInputText] = useState('');
   const [isConnected, setIsConnected] = useState(false);
+  const [isConnecting, setIsConnecting] = useState(false);
 
   const socketRef = useRef(null);
   const peerConnectionRef = useRef(null);
   const dataChannelRef = useRef(null);
-  
-  // Wachtwoord opslaan in een ref om binnen de socket callbacks te gebruiken
-  const passwordRef = useRef('');
+  const iceConfigRef = useRef(FALLBACK_ICE_CONFIG);
 
-  // WebRTC config: FORCED TURN (relay) to prevent IP leaks. No STUN servers.
-  const configuration = {
-    iceTransportPolicy: 'relay',
-    iceServers: [
-      {
-        urls: 'turn:openrelay.metered.ca:80',
-        username: 'openrelayproject',
-        credential: 'openrelayproject'
-      },
-      {
-        urls: 'turn:openrelay.metered.ca:443',
-        username: 'openrelayproject',
-        credential: 'openrelayproject'
-      },
-      {
-        urls: 'turn:openrelay.metered.ca:443?transport=tcp',
-        username: 'openrelayproject',
-        credential: 'openrelayproject'
-      }
-    ],
+  const wireRoomIdRef = useRef('');
+  const humanRoomIdRef = useRef('');
+  const roomSaltRef = useRef(null);
+  const authKeyRef = useRef(null);
+  const keyPairRef = useRef(null);
+  const sessionKeyRef = useRef(null);
+  const isInitiatorRef = useRef(false);
+  const pendingCandidatesRef = useRef([]);
+
+  const cleanupSession = (nextStatus = 'Niet verbonden') => {
+    if (dataChannelRef.current) {
+      dataChannelRef.current.close();
+      dataChannelRef.current = null;
+    }
+    if (peerConnectionRef.current) {
+      peerConnectionRef.current.close();
+      peerConnectionRef.current = null;
+    }
+    if (socketRef.current) {
+      socketRef.current.disconnect();
+      socketRef.current = null;
+    }
+    wireRoomIdRef.current = '';
+    humanRoomIdRef.current = '';
+    roomSaltRef.current = null;
+    authKeyRef.current = null;
+    keyPairRef.current = null;
+    sessionKeyRef.current = null;
+    isInitiatorRef.current = false;
+    pendingCandidatesRef.current = [];
+    setSessionCode('');
+    setMessages([]);
+    setIsConnected(false);
+    setIsConnecting(false);
+    setStatus(nextStatus);
   };
 
   useEffect(() => {
     return () => {
-      if (dataChannelRef.current) dataChannelRef.current.close();
-      if (peerConnectionRef.current) peerConnectionRef.current.close();
-      if (socketRef.current) socketRef.current.disconnect();
+      cleanupSession('Niet verbonden');
     };
   }, []);
 
+  const flushPendingCandidates = async (pc) => {
+    while (pendingCandidatesRef.current.length > 0) {
+      const candidate = pendingCandidatesRef.current.shift();
+      try {
+        await pc.addIceCandidate(new RTCIceCandidate(candidate));
+      } catch {
+        // Negeer ongeldige/verlate ICE-kandidaten
+      }
+    }
+  };
+
   const handleConnect = async () => {
-    if (!roomId.trim() || !password.trim()) {
+    const trimmedRoom = roomId.trim();
+    if (!trimmedRoom || !password) {
       alert('Vul een koppelcode én wachtwoord in');
       return;
     }
-    
-    passwordRef.current = password;
-    const code = await generateSessionCode(roomId, password);
-    setSessionCode(code);
-    
-    setStatus('Verbinden...');
-    
-    socketRef.current = io(SIGNALING_URL);
-    const socket = socketRef.current;
 
-    socket.on('connect', () => {
-      setStatus('Verbonden met server, wachten op peer...');
-      socket.emit('join-room', roomId);
-    });
+    setIsConnecting(true);
+    setStatus('Sleutels voorbereiden...');
 
-    socket.on('user-joined', async () => {
-      setStatus('Andere gebruiker verbonden, WebRTC opzetten...');
-      await createOffer();
-    });
+    try {
+      const [wireId, salt, keyPair] = await Promise.all([
+        deriveWireRoomId(trimmedRoom, password),
+        deriveRoomSalt(trimmedRoom),
+        generateEphemeralKeyPair(),
+      ]);
+      const authKey = await deriveAuthKey(password, salt);
 
-    socket.on('offer', async (data) => {
-      setStatus('Verbinding (offer) accepteren...');
+      wireRoomIdRef.current = wireId;
+      humanRoomIdRef.current = trimmedRoom;
+      roomSaltRef.current = salt;
+      authKeyRef.current = authKey;
+      keyPairRef.current = keyPair;
+      sessionKeyRef.current = null;
+      isInitiatorRef.current = false;
+      pendingCandidatesRef.current = [];
+
+      // Wis plaintext wachtwoord uit React-state zodra sleutels zijn afgeleid
+      setPassword('');
+
       try {
-        const offer = await decryptData(data.offer, passwordRef.current);
-        await handleOffer(offer);
-      } catch (err) {
-        setStatus('Fout: Sleutel/Wachtwoord ongeldig');
-        console.error(err);
-      }
-    });
-
-    socket.on('answer', async (data) => {
-      setStatus('Verbinding (answer) afronden...');
-      try {
-        const answer = await decryptData(data.answer, passwordRef.current);
-        await handleAnswer(answer);
-      } catch (err) {
-        setStatus('Fout: Sleutel/Wachtwoord ongeldig');
-        console.error(err);
-      }
-    });
-
-    socket.on('ice-candidate', async (data) => {
-      if (peerConnectionRef.current) {
-        try {
-          const candidate = await decryptData(data.candidate, passwordRef.current);
-          await peerConnectionRef.current.addIceCandidate(new RTCIceCandidate(candidate));
-        } catch (e) {
-          console.error('Error decrypting or adding ICE candidate', e);
+        const res = await fetch('/turn-config', { cache: 'no-store' });
+        if (res.ok) {
+          iceConfigRef.current = await res.json();
         }
+      } catch {
+        iceConfigRef.current = FALLBACK_ICE_CONFIG;
       }
-    });
+
+      setStatus('Verbinden met server...');
+      const socket = io(SIGNALING_URL, { transports: ['websocket'] });
+      socketRef.current = socket;
+
+      socket.on('connect', () => {
+        setStatus('Verbonden met server, wachten op peer...');
+        socket.emit('join-room', wireRoomIdRef.current);
+      });
+
+      socket.on('room-full', () => {
+        cleanupSession('Fout: Kamer is vol (max 2 personen)');
+      });
+
+      socket.on('rate-limited', () => {
+        setStatus('Te veel verzoeken, wacht even...');
+      });
+
+      socket.on('server-busy', () => {
+        cleanupSession('Server is tijdelijk bezet, probeer later opnieuw');
+      });
+
+      socket.on('user-joined', async () => {
+        isInitiatorRef.current = true;
+        setStatus('Peer gevonden, ECDH sleuteluitwisseling...');
+        try {
+          const pubJwk = await exportPublicKey(keyPairRef.current.publicKey);
+          const payload = await encryptWithKey(pubJwk, authKeyRef.current);
+          socket.emit('key-exchange', { roomId: wireRoomIdRef.current, payload });
+        } catch {
+          setStatus('Fout bij sleuteluitwisseling');
+        }
+      });
+
+      socket.on('key-exchange', async (data) => {
+        try {
+          const peerJwk = await decryptWithKey(data.payload, authKeyRef.current);
+          const peerPublicKey = await importPublicKey(peerJwk);
+          sessionKeyRef.current = await deriveSessionKey(
+            keyPairRef.current.privateKey,
+            peerPublicKey,
+            roomSaltRef.current
+          );
+
+          if (!isInitiatorRef.current) {
+            const myPubJwk = await exportPublicKey(keyPairRef.current.publicKey);
+            const payload = await encryptWithKey(myPubJwk, authKeyRef.current);
+            socket.emit('key-exchange', { roomId: wireRoomIdRef.current, payload });
+            setStatus('Sleutels afgestemd, wachten op offer...');
+          } else {
+            setStatus('Sleutels afgestemd, WebRTC opzetten...');
+            await createOffer();
+          }
+        } catch {
+          setStatus('Fout: Wachtwoord komt niet overeen');
+        }
+      });
+
+      socket.on('offer', async (data) => {
+        if (!sessionKeyRef.current) return;
+        setStatus('Verbinding (offer) accepteren...');
+        try {
+          const offer = await decryptWithKey(data.offer, sessionKeyRef.current);
+          await handleOffer(offer);
+        } catch {
+          setStatus('Fout: Sleutel of offer ongeldig');
+        }
+      });
+
+      socket.on('answer', async (data) => {
+        if (!sessionKeyRef.current) return;
+        setStatus('Verbinding (answer) afronden...');
+        try {
+          const answer = await decryptWithKey(data.answer, sessionKeyRef.current);
+          await handleAnswer(answer);
+        } catch {
+          setStatus('Fout: Sleutel of answer ongeldig');
+        }
+      });
+
+      socket.on('ice-candidate', async (data) => {
+        if (!sessionKeyRef.current) return;
+        try {
+          const candidate = await decryptWithKey(data.candidate, sessionKeyRef.current);
+          const pc = peerConnectionRef.current;
+          if (pc && pc.remoteDescription) {
+            await pc.addIceCandidate(new RTCIceCandidate(candidate));
+          } else {
+            pendingCandidatesRef.current.push(candidate);
+          }
+        } catch {
+          // Negeer niet-ontsleutelbare of ongeldige kandidaat
+        }
+      });
+    } catch {
+      cleanupSession('Fout bij initialiseren van encryptie');
+    }
   };
 
   const createPeerConnection = () => {
-    const pc = new RTCPeerConnection(configuration);
-    
+    const pc = new RTCPeerConnection(iceConfigRef.current);
+
     pc.onicecandidate = async (event) => {
-      if (event.candidate) {
+      if (event.candidate && sessionKeyRef.current && socketRef.current) {
         try {
-          const encryptedCandidate = await encryptData(event.candidate, passwordRef.current);
-          socketRef.current.emit('ice-candidate', { candidate: encryptedCandidate, roomId });
-        } catch (e) {
-          console.error('Failed to encrypt ICE candidate', e);
+          const encryptedCandidate = await encryptWithKey(event.candidate, sessionKeyRef.current);
+          socketRef.current.emit('ice-candidate', {
+            candidate: encryptedCandidate,
+            roomId: wireRoomIdRef.current,
+          });
+        } catch {
+          // Negeer encryptiefout bij sluitende verbinding
         }
       }
     };
@@ -129,9 +264,11 @@ function App() {
       if (pc.connectionState === 'connected') {
         setStatus('P2P Verbonden!');
         setIsConnected(true);
+        setIsConnecting(false);
       } else if (pc.connectionState === 'disconnected' || pc.connectionState === 'failed') {
         setStatus('Verbinding verbroken');
         setIsConnected(false);
+        setIsConnecting(false);
       }
     };
 
@@ -149,6 +286,11 @@ function App() {
     dc.onopen = () => {
       setStatus('P2P Verbonden!');
       setIsConnected(true);
+      setIsConnecting(false);
+    };
+    dc.onclose = () => {
+      setStatus('Verbinding verbroken');
+      setIsConnected(false);
     };
     dc.onmessage = (event) => {
       setMessages((prev) => [...prev, { text: event.data, isMe: false }]);
@@ -162,10 +304,9 @@ function App() {
 
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
-    
-    // Encrypt the offer before sending to the signaling server
-    const encryptedOffer = await encryptData(offer, passwordRef.current);
-    socketRef.current.emit('offer', { offer: encryptedOffer, roomId });
+
+    const encryptedOffer = await encryptWithKey(offer, sessionKeyRef.current);
+    socketRef.current.emit('offer', { offer: encryptedOffer, roomId: wireRoomIdRef.current });
   };
 
   const handleOffer = async (offer) => {
@@ -173,14 +314,32 @@ function App() {
     await pc.setRemoteDescription(new RTCSessionDescription(offer));
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
-    
-    // Encrypt the answer before sending
-    const encryptedAnswer = await encryptData(answer, passwordRef.current);
-    socketRef.current.emit('answer', { answer: encryptedAnswer, roomId });
+
+    const sas = await generateDtlsSas(
+      pc.localDescription.sdp,
+      pc.remoteDescription.sdp,
+      humanRoomIdRef.current
+    );
+    if (sas) setSessionCode(sas);
+
+    await flushPendingCandidates(pc);
+
+    const encryptedAnswer = await encryptWithKey(answer, sessionKeyRef.current);
+    socketRef.current.emit('answer', { answer: encryptedAnswer, roomId: wireRoomIdRef.current });
   };
 
   const handleAnswer = async (answer) => {
-    await peerConnectionRef.current.setRemoteDescription(new RTCSessionDescription(answer));
+    const pc = peerConnectionRef.current;
+    await pc.setRemoteDescription(new RTCSessionDescription(answer));
+
+    const sas = await generateDtlsSas(
+      pc.localDescription.sdp,
+      pc.remoteDescription.sdp,
+      humanRoomIdRef.current
+    );
+    if (sas) setSessionCode(sas);
+
+    await flushPendingCandidates(pc);
   };
 
   const handleSend = () => {
@@ -194,11 +353,24 @@ function App() {
   return (
     <div className="App">
       <header className="header">
-        <h1>Anonieme Chat</h1>
+        <div className="header-top">
+          <h1>Anonieme Chat</h1>
+          {(isConnected || isConnecting) && (
+            <button
+              onClick={() => cleanupSession('Verbinding handmatig verbroken')}
+              className="btn-disconnect"
+            >
+              Verbreek
+            </button>
+          )}
+        </div>
         <p className="status">{status}</p>
         {isConnected && sessionCode && (
-          <div className="session-code" title="Vergelijk deze code met je chatpartner om afluisteren (MITM) uit te sluiten">
-            🔒 Sessie: <strong>{sessionCode}</strong>
+          <div
+            className="session-code"
+            title="DTLS-fingerprint verificatiecode: vergelijk deze met je chatpartner om een actieve MITM uit te sluiten"
+          >
+            🔒 DTLS SAS: <strong>{sessionCode}</strong>
           </div>
         )}
       </header>
@@ -212,6 +384,7 @@ function App() {
             onChange={(e) => setRoomId(e.target.value)}
             placeholder="Kamer Code (bijv. 1234)"
             className="input"
+            disabled={isConnecting}
           />
           <input
             type="password"
@@ -220,10 +393,18 @@ function App() {
             placeholder="Geheim Wachtwoord"
             className="input"
             style={{ marginTop: '10px' }}
+            disabled={isConnecting}
           />
-          <button onClick={handleConnect} className="btn" style={{ marginTop: '15px' }}>Veilig Verbinden</button>
+          <button
+            onClick={handleConnect}
+            className="btn"
+            style={{ marginTop: '15px' }}
+            disabled={isConnecting}
+          >
+            {isConnecting ? 'Bezig met verbinden...' : 'Veilig Verbinden'}
+          </button>
           <p className="instruction">
-            Spreek een code en wachtwoord af. Het wachtwoord wordt gebruikt voor <strong>E2E encryptie</strong> en verlaat nooit de browser.
+            Spreek een code en wachtwoord af. Het wachtwoord en je kamercode verlaten nooit leesbaar je browser (ECDH P-256 + DTLS).
           </p>
         </div>
       ) : (

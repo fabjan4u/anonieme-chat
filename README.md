@@ -25,18 +25,20 @@ You can test the application right now using this live instance:
 
 *Tip: Open this link on two different devices, agree on a Room Code (like "1234") AND a Secret Password, and click "Secure Connect".*
 
-## 🔒 Hardened Security Features (New)
-This app has recently undergone a massive security overhaul to mitigate the inherent flaws of standard WebRTC apps:
+## 🔒 Hardened Security Features (v2)
+This app has undergone a thorough cryptographic and transport-layer overhaul to mitigate the inherent flaws of standard WebRTC apps:
 
-- **Signaling E2E Encryption:** Connection data (SDP/ICE) is encrypted locally in your browser using **AES-GCM (Web Crypto API)** before reaching the server. Even if the signaling server is compromised, it cannot execute a Man-In-The-Middle (MITM) attack without your shared password.
-- **Strict IP-Leak Protection (Relay-Only):** Standard STUN servers have been stripped out. WebRTC is forced to operate in `relay` mode via a TURN server. This ensures your local network and public IP address are completely hidden from your chat partner.
-- **Visual Session Verification:** A cryptographic hash (Session Code) based on your shared keys is displayed. If both screens show the same Session Code, you are cryptographically guaranteed to be safe from eavesdropping.
-- **Backend Hardening:** The Node.js server features in-memory Rate Limiting to prevent brute-forcing and is configured for **Zero Logging**. No socket IDs or room activities are printed to terminal logs.
+- **Ephemeral ECDH (P-256) + HKDF Signaling Encryption:** Connection data (SDP/ICE) is encrypted locally in your browser using **AES-GCM 256-bit** keys derived from an ephemeral **ECDH P-256** key exchange (authenticated with per-room salted **PBKDF2**). Even if the signaling server is compromised, it cannot execute a silent MITM attack or decrypt past signaling traffic.
+- **Opaque Wire Room IDs:** Your human-readable room code is hashed client-side (`SHA-256`) before leaving the browser, so the signaling server never sees the actual room code.
+- **Real DTLS-Fingerprint Verification (SAS):** The Short Authentication String (`XXXX-XXXX-XXXX`) is computed directly from both peers' **WebRTC DTLS SHA-256 certificate fingerprints** in the SDP. Comparing this code out-of-band detects any active DTLS MITM attack.
+- **Strict IP-Leak Protection (Relay-Only) & Configurable TURN:** Standard STUN servers are stripped out; WebRTC is forced into `relay` mode. Supports self-hosted `coturn` with short-lived HMAC credentials via `/turn-config` (with OpenRelay fallback).
+- **WebSocket & HTTP Hardening:** Enforces `trust proxy` for accurate IP rate limiting, per-socket token-bucket rate limits on all Socket.IO events (`join-room`, `key-exchange`, `offer`, `answer`, `ice-candidate`), 64 KB payload caps, strict schema validation, a **2-peer room cap**, restricted CORS, and **Zero Application Logging**.
 
 ### ⚠️ Security & Threat Model Disclaimer
-*Transparency is crucial in cybersecurity.* While this app employs aggressive hardening (AES-GCM signaling, Relay-only WebRTC), it is a browser-based hobby project, NOT a replacement for audited protocols like Signal or Session. 
-- **Browser limits:** Because this is a web app, users are vulnerable to JavaScript supply chain attacks if the host server is compromised. 
-- **No Forward Secrecy:** We lack the advanced Double Ratchet mechanism. 
+*Transparency is crucial in cybersecurity.* While this app employs strong browser-native hardening (ECDH P-256, DTLS-bound SAS, Relay-only WebRTC, WebSocket rate limiting), it is a browser-based project, NOT a replacement for audited protocols like Signal or SimpleX. 
+- **Browser limits:** Because this is a web app, users remain vulnerable to JavaScript supply chain attacks if the host server is compromised.
+- **Infrastructure metadata:** Even with zero application logging, reverse proxies (e.g. Render) and TURN relays still process network metadata (IP addresses, timing, traffic volume).
+- **No Double Ratchet:** DataChannel messages rely on WebRTC's DTLS-SRTP transport encryption rather than per-message Double Ratchet ratcheting.
 - **Use responsibly:** Do not use this for life-and-death threat models.
 
 ## 🚀 Self-Hosting (Deploy)
@@ -75,19 +77,21 @@ Je kunt de applicatie direct uitproberen via deze live versie:
 
 *Tip: Open deze link op twee verschillende apparaten, spreek een Kamer Code (bijv. "123") én een Geheim Wachtwoord af, en druk op "Veilig Verbinden".*
 
-## 🔒 Hardcore Beveiligingsfuncties (Nieuw)
-Deze app heeft recent een gigantische beveiligings-upgrade gekregen om de fundamentele zwaktes van normale WebRTC-apps te elimineren:
+## 🔒 Hardcore Beveiligingsfuncties (v2)
+Deze app heeft een grondige cryptografische en transport-upgrade gekregen om de fundamentele zwaktes van normale WebRTC-apps aan te pakken:
 
-- **E2E Versleutelde Signaling:** Al het verbindingsverkeer wordt *lokaal in je browser* versleuteld met **AES-GCM (Web Crypto API)** en een PBKDF2 afgeleide sleutel. Zelfs een gehackte Render-server ziet alleen onleesbare ruis en kan geen MITM-aanval uitvoeren zonder jullie geheime wachtwoord.
-- **Anti-IP-Lekken (Relay-Only):** We hebben publieke STUN-servers uitgeschakeld. Al het WebRTC netwerkverkeer wordt geforceerd via de beveiligde TURN-server gestuurd (`relay`). Hierdoor lekt jouw IP-adres nooit meer naar je chatpartner.
-- **Sessie Verificatie (Safety Numbers):** De chat toont nu een unieke "Sessie Code" in beeld (gebaseerd op een veilige SHA-hash). Als jij en je partner dezelfde code zien, is afluisteren wiskundig onmogelijk gemaakt.
-- **Backend Hardening:** De Node.js server kent nu strikte in-memory **Rate Limiting** (tegen brute-force) en **Zero Logging**. Er wordt niets (geen IP's, geen kamer-ID's) meer naar de terminal-logs van de hoster geschreven.
+- **Ephemeral ECDH (P-256) + HKDF Signaling:** Al het verbindingsverkeer (SDP/ICE) wordt *lokaal in je browser* versleuteld met **AES-GCM 256-bit** via een tijdelijke **ECDH P-256** sleuteluitwisseling (geauthenticeerd met per-room salted **PBKDF2**).
+- **Gehashte Kamer-ID's:** Je ingevoerde kamercode wordt lokaal gehasht (`SHA-256`), zodat de signaling-server nooit de leesbare kamercode te zien krijgt.
+- **Echte DTLS-Fingerprint Verificatie (SAS):** De getoonde verificatiecode (`XXXX-XXXX-XXXX`) wordt berekend over de daadwerkelijke **WebRTC DTLS SHA-256 certificaat-fingerprints** van beide peers. Zo is een actieve MITM-aanval direct te detecteren.
+- **Anti-IP-Lekken (Relay-Only) & Eigen TURN Support:** Publieke STUN-servers zijn uitgeschakeld (`relay`-only). Via `/turn-config` ondersteunt de server een eigen `coturn`-server met kortlevende HMAC-credentials (met OpenRelay als fallback).
+- **WebSocket & Backend Hardening:** Voorzien van `trust proxy`, per-socket token-bucket **Rate Limiting** op alle WebSocket-events, 64 KB payload-limieten, strikte schema-validatie, een **limiet van max 2 peers per kamer**, beperkte CORS en **Zero Application Logging**.
 
 ### ⚠️ Security & Threat Model Disclaimer
-*Eerlijkheid duurt het langst in cybersecurity.* Hoewel deze app nu maximaal gehard is tegen de bekende kwetsbaarheden van WebRTC, blijft het een hobbyproject in een webbrowser en is het GEEN vervanger voor geauditeerde apps als Signal of SimpleX.
-- Omdat het een web-app is, blijf je kwetsbaar voor "Supply Chain" aanvallen (als iemand de Render server hackt en de JavaScript frontend aanpast, kan je wachtwoord gestolen worden voordat het versleutelt).
-- Deze app heeft geen geavanceerde *Forward Secrecy* (Double Ratchet). 
-- Gebruik het voor privacy en anonieme chats, maar niet als je leven er vanaf hangt.
+*Eerlijkheid duurt het langst in cybersecurity.* Hoewel deze app zwaar gehard is (ECDH P-256, DTLS-SAS, Relay-only WebRTC, WS rate-limiting), blijft het een web-app en is het GEEN vervanger voor geauditeerde apps als Signal of SimpleX.
+- **Browser-limieten:** Als de host-server wordt gehackt en de JavaScript wordt aangepast (supply-chain aanval), kan client-side crypto worden omzeild.
+- **Netwerk-metadata:** Ondanks zero application logging verwerken reverse proxies (zoals Render) en TURN-relays altijd netwerk-metadata (IP-adressen, timing en volume).
+- **Geen Double Ratchet:** Berichten over het DataChannel leunen op WebRTC's DTLS-SRTP transportencryptie, niet op per-bericht Double Ratchet.
+- Gebruik het voor privacy en anonieme chats, maar niet voor levensbedreigende situaties.
 
 ## 🚀 Zelf hosten (Deploy)
 
