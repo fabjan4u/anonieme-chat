@@ -7,10 +7,12 @@ import {
   exportPublicKey,
   importPublicKey,
   deriveSessionKey,
+  deriveSessionKeys,
   encryptWithKey,
   decryptWithKey,
   extractDtlsFingerprint,
   generateDtlsSas,
+  generateSecureCredentials,
 } from './crypto';
 
 describe('crypto module', () => {
@@ -83,5 +85,40 @@ describe('crypto module', () => {
     expect(sasA).toMatch(/^[0-9A-F]{4}-[0-9A-F]{4}-[0-9A-F]{4}$/);
     expect(sasA).toBe(sasB);
     expect(sasMitm).not.toBe(sasA);
+  });
+
+  it('ratchets DataChannel messages with per-message forward secrecy and replay protection', async () => {
+    const salt = await deriveRoomSalt('ratchet-room');
+    const kpInit = await generateEphemeralKeyPair();
+    const kpResp = await generateEphemeralKeyPair();
+
+    const initKeys = await deriveSessionKeys(kpInit.privateKey, kpResp.publicKey, salt, true);
+    const respKeys = await deriveSessionKeys(kpResp.privateKey, kpInit.publicKey, salt, false);
+
+    const p0 = await initKeys.ratchet.encryptMessage('Bericht 1');
+    const p1 = await initKeys.ratchet.encryptMessage('Bericht 2');
+    expect(p0.i).toBe(0);
+    expect(p1.i).toBe(1);
+
+    // Out-of-order / replay rejected
+    await expect(respKeys.ratchet.decryptMessage(p1)).rejects.toThrow();
+
+    expect(await respKeys.ratchet.decryptMessage(p0)).toBe('Bericht 1');
+    // Replay of p0 rejected after advancing
+    await expect(respKeys.ratchet.decryptMessage(p0)).rejects.toThrow();
+
+    expect(await respKeys.ratchet.decryptMessage(p1)).toBe('Bericht 2');
+
+    // Responder -> Initiator
+    const r0 = await respKeys.ratchet.encryptMessage('Antwoord 1');
+    expect(await initKeys.ratchet.decryptMessage(r0)).toBe('Antwoord 1');
+  });
+
+  it('generates high-entropy credentials', () => {
+    const c1 = generateSecureCredentials();
+    const c2 = generateSecureCredentials();
+    expect(c1.roomId).toHaveLength(8);
+    expect(c1.password).toMatch(/^[A-Za-z0-9]{5}-[A-Za-z0-9]{5}-[A-Za-z0-9]{5}-[A-Za-z0-9]{5}$/);
+    expect(c1.password).not.toBe(c2.password);
   });
 });

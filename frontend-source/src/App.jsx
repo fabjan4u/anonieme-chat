@@ -7,10 +7,11 @@ import {
   generateEphemeralKeyPair,
   exportPublicKey,
   importPublicKey,
-  deriveSessionKey,
+  deriveSessionKeys,
   encryptWithKey,
   decryptWithKey,
   generateDtlsSas,
+  generateSecureCredentials,
 } from './crypto';
 import './App.css';
 
@@ -58,10 +59,15 @@ function App() {
   const authKeyRef = useRef(null);
   const keyPairRef = useRef(null);
   const sessionKeyRef = useRef(null);
+  const ratchetRef = useRef(null);
   const isInitiatorRef = useRef(false);
   const pendingCandidatesRef = useRef([]);
 
   const cleanupSession = (nextStatus = 'Niet verbonden') => {
+    if (ratchetRef.current) {
+      ratchetRef.current.destroy();
+      ratchetRef.current = null;
+    }
     if (dataChannelRef.current) {
       dataChannelRef.current.close();
       dataChannelRef.current = null;
@@ -182,11 +188,14 @@ function App() {
         try {
           const peerJwk = await decryptWithKey(data.payload, authKeyRef.current);
           const peerPublicKey = await importPublicKey(peerJwk);
-          sessionKeyRef.current = await deriveSessionKey(
+          const { sessionKey, ratchet } = await deriveSessionKeys(
             keyPairRef.current.privateKey,
             peerPublicKey,
-            roomSaltRef.current
+            roomSaltRef.current,
+            isInitiatorRef.current
           );
+          sessionKeyRef.current = sessionKey;
+          ratchetRef.current = ratchet;
 
           if (!isInitiatorRef.current) {
             const myPubJwk = await exportPublicKey(keyPairRef.current.publicKey);
@@ -292,8 +301,15 @@ function App() {
       setStatus('Verbinding verbroken');
       setIsConnected(false);
     };
-    dc.onmessage = (event) => {
-      setMessages((prev) => [...prev, { text: event.data, isMe: false }]);
+    dc.onmessage = async (event) => {
+      if (!ratchetRef.current) return;
+      try {
+        const packet = JSON.parse(event.data);
+        const text = await ratchetRef.current.decryptMessage(packet);
+        setMessages((prev) => [...prev, { text, isMe: false }]);
+      } catch {
+        setStatus('Waarschuwing: ongeldig of gemanipuleerd bericht genegeerd');
+      }
     };
   };
 
@@ -342,12 +358,25 @@ function App() {
     await flushPendingCandidates(pc);
   };
 
-  const handleSend = () => {
-    if (inputText.trim() && isConnected && dataChannelRef.current?.readyState === 'open') {
-      dataChannelRef.current.send(inputText);
-      setMessages((prev) => [...prev, { text: inputText, isMe: true }]);
+  const handleSend = async () => {
+    if (
+      inputText.trim() &&
+      isConnected &&
+      dataChannelRef.current?.readyState === 'open' &&
+      ratchetRef.current
+    ) {
+      const text = inputText;
       setInputText('');
+      const packet = await ratchetRef.current.encryptMessage(text);
+      dataChannelRef.current.send(JSON.stringify(packet));
+      setMessages((prev) => [...prev, { text, isMe: true }]);
     }
+  };
+
+  const handleGenerateCredentials = () => {
+    const creds = generateSecureCredentials();
+    setRoomId(creds.roomId);
+    setPassword(creds.password);
   };
 
   return (
@@ -391,18 +420,26 @@ function App() {
             value={password}
             onChange={(e) => setPassword(e.target.value)}
             placeholder="Geheim Wachtwoord"
-            className="input"
-            style={{ marginTop: '10px' }}
+            className="input input-spaced"
             disabled={isConnecting}
           />
-          <button
-            onClick={handleConnect}
-            className="btn"
-            style={{ marginTop: '15px' }}
-            disabled={isConnecting}
-          >
-            {isConnecting ? 'Bezig met verbinden...' : 'Veilig Verbinden'}
-          </button>
+          <div className="connect-actions">
+            <button
+              onClick={handleGenerateCredentials}
+              className="btn-secondary"
+              disabled={isConnecting}
+              type="button"
+            >
+              Genereer Sterke Code
+            </button>
+            <button
+              onClick={handleConnect}
+              className="btn"
+              disabled={isConnecting}
+            >
+              {isConnecting ? 'Bezig met verbinden...' : 'Veilig Verbinden'}
+            </button>
+          </div>
           <p className="instruction">
             Spreek een code en wachtwoord af. Het wachtwoord en je kamercode verlaten nooit leesbaar je browser (ECDH P-256 + DTLS).
           </p>
